@@ -15,6 +15,7 @@ namespace TapMinimize {
   public int Key { get; set; }
   public int Taps { get; set; }
   public bool Enabled { get; set; }
+  public bool Restore { get; set; }
   public Binding() { Enabled = true; Taps = 3; }
  }
  public class Settings {
@@ -51,6 +52,22 @@ namespace TapMinimize {
    count = 0; return 1;
   }
  }
+ public sealed class ShortcutRouter {
+  readonly Settings settings;
+  readonly List<TapDetector> detectors = new List<TapDetector>();
+  public ShortcutRouter(Settings settings) { this.settings = settings; Reset(); }
+  public void Reset() { detectors.Clear(); foreach(var b in settings.Bindings) detectors.Add(new TapDetector()); }
+  public List<Binding> Feed(int raw, bool isDown, long now) {
+   var actions = new List<Binding>();
+   var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   for(int i=0;i<settings.Bindings.Count;i++) {
+    var b = settings.Bindings[i];
+    if(detectors[i].Release(raw,isDown,now,settings.Gap,b.Key,b.Taps) != 0 && b.Enabled && paths.Add(b.Path))
+     actions.Add(new Binding { Path=b.Path, Restore=b.Restore });
+   }
+   return actions;
+  }
+ }
  internal static class Native {
   public delegate IntPtr HookProc(int code, IntPtr message, IntPtr data);
   public delegate bool WindowProc(IntPtr window, IntPtr param);
@@ -73,29 +90,39 @@ namespace TapMinimize {
    finally { CloseHandle(p); }
   }
   public static int Minimize(string path) {
-   int changed = 0;
+   return Apply(path, false).Count;
+  }
+  public sealed class WindowResult { public int Count; public bool Restored; }
+  public static WindowResult Apply(string path, bool toggleRestore) {
+   var windows = new List<IntPtr>();
    EnumWindows(delegate(IntPtr hwnd, IntPtr unused) {
-    if(!IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
+    if(!IsWindowVisible(hwnd)) return true;
     uint pid; GetWindowThreadProcessId(hwnd, out pid);
     if(String.Equals(ProcessPath(pid), path, StringComparison.OrdinalIgnoreCase)) {
-     if(ShowWindowAsync(hwnd, 6)) changed++;
+     windows.Add(hwnd);
     }
     return true;
    }, IntPtr.Zero);
-   return changed;
+   bool restore = toggleRestore && windows.Count > 0 && windows.TrueForAll(IsIconic);
+   var result = new WindowResult { Restored = restore };
+   foreach(IntPtr hwnd in windows) {
+    if(IsIconic(hwnd) == restore && ShowWindowAsync(hwnd, restore ? 9 : 6)) result.Count++;
+   }
+   return result;
   }
  }
  public sealed class MainForm : Form {
   Settings settings;
   readonly string config = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TapMinimize", "settings.xml");
-  readonly ListView list = new ListView();
+  readonly DataGridView list = new DataGridView();
   readonly TextBox file = new TextBox();
   readonly ComboBox key = new ComboBox();
   readonly NumericUpDown taps = new NumericUpDown(), gap = new NumericUpDown();
   readonly Label status = new Label();
   readonly CheckBox paused = new CheckBox();
+  readonly CheckBox restore = new CheckBox { Text = "Restore on repeat", AutoSize = true, Margin = new Padding(10,6,8,0) };
   readonly NotifyIcon tray = new NotifyIcon();
-  readonly List<TapDetector> detectors = new List<TapDetector>();
+  ShortcutRouter router;
   Native.HookProc callback;
   IntPtr hook;
   bool quitting, filling;
@@ -105,22 +132,35 @@ namespace TapMinimize {
    public KeyChoice(int code, string label) { Code = code; Label = label; }
   }
   public MainForm() {
-   Text = "TapMinimize"; ClientSize = new Size(790, 525); MinimumSize = new Size(720, 560);
+   Text = "TapMinimize"; ClientSize = new Size(940, 525); MinimumSize = new Size(940, 560);
    Font = new Font("Segoe UI", 10); StartPosition = FormStartPosition.CenterScreen;
    settings = LoadSettings();
+   router = new ShortcutRouter(settings);
    var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 7 };
    root.RowStyles.Add(new RowStyle(SizeType.Absolute, 38)); root.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
    root.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
    root.RowStyles.Add(new RowStyle(SizeType.Absolute, 45)); root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44)); root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
    Controls.Add(root);
    root.Controls.Add(new Label { Text = "Your apps. A few taps away.", Font = new Font(Font.FontFamily, 17, FontStyle.Bold), AutoSize = true });
-   root.Controls.Add(new Label { Text = "Tap an assigned key repeatedly to minimize all windows of that app, even in the background.", Dock = DockStyle.Fill });
-   list.Dock = DockStyle.Fill; list.View = View.Details; list.FullRowSelect = true; list.MultiSelect = false; list.CheckBoxes = true; list.HideSelection = false;
-   list.Columns.Add("App / enabled", 180); list.Columns.Add("Shortcut", 120); list.Columns.Add("Executable", 405);
-   list.SelectedIndexChanged += delegate { FillEditor(); };
-   list.ItemChecked += delegate(object sender, ItemCheckedEventArgs e) {
-    if(filling || e.Item.Index >= settings.Bindings.Count) return;
-    settings.Bindings[e.Item.Index].Enabled = e.Item.Checked; ResetDetectors(); SaveSettings();
+   root.Controls.Add(new Label { Text = "Share shortcuts across apps. Enable Restore on repeat to toggle each app's windows.", Dock = DockStyle.Fill });
+   list.Dock = DockStyle.Fill; list.SelectionMode = DataGridViewSelectionMode.FullRowSelect; list.MultiSelect = false;
+   list.AllowUserToAddRows = false; list.AllowUserToDeleteRows = false; list.RowHeadersVisible = false; list.AutoGenerateColumns = false;
+   list.BackgroundColor = SystemColors.Window; list.AllowUserToResizeRows = false;
+   list.Columns.Add(new DataGridViewCheckBoxColumn { Name="Enabled", HeaderText="Enabled", Width=70 });
+   list.Columns.Add(new DataGridViewTextBoxColumn { Name="App", HeaderText="App", Width=150, ReadOnly=true });
+   list.Columns.Add(new DataGridViewTextBoxColumn { Name="Shortcut", HeaderText="Shortcut", Width=110, ReadOnly=true });
+   list.Columns.Add(new DataGridViewCheckBoxColumn { Name="Restore", HeaderText="Restore on repeat", Width=145 });
+   list.Columns.Add(new DataGridViewTextBoxColumn { Name="Executable", HeaderText="Executable", AutoSizeMode=DataGridViewAutoSizeColumnMode.Fill, ReadOnly=true });
+   foreach(DataGridViewColumn column in list.Columns) column.SortMode = DataGridViewColumnSortMode.NotSortable;
+   list.SelectionChanged += delegate { if(!filling) FillEditor(); };
+   list.CurrentCellDirtyStateChanged += delegate { if(list.IsCurrentCellDirty) list.CommitEdit(DataGridViewDataErrorContexts.Commit); };
+   list.CellValueChanged += delegate(object sender, DataGridViewCellEventArgs e) {
+    if(filling || e.RowIndex < 0 || e.RowIndex >= settings.Bindings.Count) return;
+    var b = settings.Bindings[e.RowIndex];
+    if(e.ColumnIndex == 0) b.Enabled = Convert.ToBoolean(list.Rows[e.RowIndex].Cells[0].Value);
+    else if(e.ColumnIndex == 3) b.Restore = Convert.ToBoolean(list.Rows[e.RowIndex].Cells[3].Value);
+    else return;
+    FillEditor(); ResetDetectors(); SaveSettings();
    };
    root.Controls.Add(list);
    var pathRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2 };
@@ -138,9 +178,10 @@ namespace TapMinimize {
    for(int i=65;i<=90;i++) key.Items.Add(new KeyChoice(i,((char)i).ToString()));
    key.SelectedIndex = 0; edit.Controls.Add(key);
    edit.Controls.Add(new Label { Text = "Taps", AutoSize = true, Margin = new Padding(12,8,6,0) }); taps.Minimum = 2; taps.Maximum = 6; taps.Value = 3; taps.Width = 55; edit.Controls.Add(taps);
+   edit.Controls.Add(restore);
    var add = new Button { Text = "Add", Width = 82 }; add.Click += delegate { Store(false); }; edit.Controls.Add(add);
    var update = new Button { Text = "Update", Width = 82 }; update.Click += delegate { Store(true); }; edit.Controls.Add(update);
-   var remove = new Button { Text = "Remove", Width = 82 }; remove.Click += delegate { if(list.SelectedIndices.Count == 0) return; settings.Bindings.RemoveAt(list.SelectedIndices[0]); RefreshList(); SaveSettings(); }; edit.Controls.Add(remove);
+   var remove = new Button { Text = "Remove", Width = 82 }; remove.Click += delegate { if(list.SelectedRows.Count == 0) return; settings.Bindings.RemoveAt(list.SelectedRows[0].Index); RefreshList(); SaveSettings(); }; edit.Controls.Add(remove);
    root.Controls.Add(edit);
    var options = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
    options.Controls.Add(new Label { Text = "Maximum gap between taps (ms)", AutoSize=true, Margin = new Padding(0,8,6,0) });
@@ -187,24 +228,24 @@ namespace TapMinimize {
   }
   string KeyName(int code) { foreach(KeyChoice choice in key.Items) if(choice.Code == code) return choice.Label; return ((Keys)code).ToString(); }
   void RefreshList() {
-   filling = true; list.Items.Clear();
-   foreach(var b in settings.Bindings) { var item = new ListViewItem(new [] {System.IO.Path.GetFileNameWithoutExtension(b.Path), KeyName(b.Key)+" x "+b.Taps,b.Path}); item.Checked = b.Enabled; list.Items.Add(item); }
-   filling = false; ResetDetectors();
+   filling = true; list.Rows.Clear();
+   foreach(var b in settings.Bindings) list.Rows.Add(b.Enabled, System.IO.Path.GetFileNameWithoutExtension(b.Path), KeyName(b.Key)+" x "+b.Taps, b.Restore, b.Path);
+   list.ClearSelection(); filling = false; ResetDetectors();
   }
-  void ResetDetectors() { detectors.Clear(); foreach(var b in settings.Bindings) detectors.Add(new TapDetector()); }
+  void ResetDetectors() { router.Reset(); }
   void FillEditor() {
-   if(list.SelectedIndices.Count == 0) return; var b = settings.Bindings[list.SelectedIndices[0]]; file.Text = b.Path; taps.Value = b.Taps;
+   if(list.SelectedRows.Count == 0) return; var b = settings.Bindings[list.SelectedRows[0].Index]; file.Text = b.Path; taps.Value = b.Taps; restore.Checked = b.Restore;
    foreach(KeyChoice choice in key.Items) if(choice.Code == b.Key) { key.SelectedItem = choice; break; }
   }
   void Store(bool update) {
    if(!File.Exists(file.Text) || !file.Text.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)) { MessageBox.Show(this,"Browse to an existing .exe file first.",Text); return; }
-   int index = update && list.SelectedIndices.Count > 0 ? list.SelectedIndices[0] : -1;
+   int index = update && list.SelectedRows.Count > 0 ? list.SelectedRows[0].Index : -1;
    if(update && index < 0) { MessageBox.Show(this,"Select an assignment to update.",Text); return; }
    int code = ((KeyChoice)key.SelectedItem).Code;
-   for(int i=0;i<settings.Bindings.Count;i++) if(i != index && settings.Bindings[i].Key == code) { MessageBox.Show(this,"This key is already assigned. Choose another key or update its existing assignment.",Text); return; }
-   var b = new Binding { Path = file.Text, Key = code, Taps = (int)taps.Value, Enabled = index < 0 || settings.Bindings[index].Enabled };
+   for(int i=0;i<settings.Bindings.Count;i++) if(i != index && settings.Bindings[i].Key == code && settings.Bindings[i].Taps == (int)taps.Value && String.Equals(settings.Bindings[i].Path,file.Text,StringComparison.OrdinalIgnoreCase)) { MessageBox.Show(this,"This app already has this shortcut. Select its row to update it.",Text); return; }
+   var b = new Binding { Path = file.Text, Key = code, Taps = (int)taps.Value, Restore = restore.Checked, Enabled = index < 0 || settings.Bindings[index].Enabled };
    if(index >= 0) settings.Bindings[index] = b; else settings.Bindings.Add(b);
-   RefreshList(); SaveSettings(); status.Text = "Saved. " + KeyName(code) + " x " + b.Taps + " minimizes " + System.IO.Path.GetFileName(b.Path) + ".";
+   RefreshList(); SaveSettings(); status.Text = "Saved. " + KeyName(code) + " x " + b.Taps + (b.Restore ? " toggles " : " minimizes ") + System.IO.Path.GetFileName(b.Path) + ".";
   }
   IntPtr Hook(int code, IntPtr message, IntPtr data) {
    if(code >= 0 && !paused.Checked) {
@@ -214,13 +255,12 @@ namespace TapMinimize {
      if((flags & 0x10) == 0) {
       int raw = Marshal.ReadInt32(data); bool isDown = msg == 0x100 || msg == 0x104;
       long now = Stopwatch.GetTimestamp() / (Stopwatch.Frequency / 1000);
-      for(int i=0;i<settings.Bindings.Count;i++) {
-       var b = settings.Bindings[i];
-       if(detectors[i].Release(raw,isDown,now,settings.Gap,b.Key,b.Taps) != 0 && b.Enabled) {
-        string path = b.Path;
-        BeginInvoke((Action)delegate { int n = Native.Minimize(path); status.Text = n > 0 ? "Minimized " + n + " window(s) of " + System.IO.Path.GetFileName(path) + "." : "No accessible, unminimized windows found for " + System.IO.Path.GetFileName(path) + "."; });
-       }
-      }
+      var actions = router.Feed(raw,isDown,now);
+      if(actions.Count > 0) BeginInvoke((Action)delegate {
+       int minimized = 0, restored = 0;
+       foreach(var action in actions) { var result = Native.Apply(action.Path,action.Restore); if(result.Restored) restored += result.Count; else minimized += result.Count; }
+       status.Text = "Minimized " + minimized + " window(s); restored " + restored + " window(s) across " + actions.Count + " assigned app(s).";
+      });
      }
     }
    }

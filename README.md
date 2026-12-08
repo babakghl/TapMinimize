@@ -12,7 +12,15 @@ Open **TapMinimize.exe**. No installer, Python, or additional packages are neede
 
 Every visible, unminimized top-level window belonging to that exact executable path will be minimized. The app does not need focus. It will not launch an app that is closed.
 
-Select a row to **Update** or **Remove** it. Uncheck a row to disable it. Each key can be assigned to one app; left and right Ctrl/Shift/Alt are treated alike. Choose different keys for different apps. **Pause shortcuts** temporarily disables all assignments.
+Select a row to **Update** or **Remove** it. Uncheck **Enabled** in a row to disable it. Left and right Ctrl/Shift/Alt are treated alike. **Pause shortcuts** temporarily disables all assignments.
+
+### Restore on repeat
+
+Each row has a **Restore on repeat** checkbox. When enabled, the same shortcut restores the app if all its visible windows are minimized. Otherwise it minimizes the app's remaining restored windows. When disabled, the shortcut only minimizes. You can also set this option in the editor before adding or updating a row. Changes made directly in the table save immediately. Existing assignments keep their minimize-only behavior until you enable restore.
+
+### Share a shortcut across apps
+
+Assign the same key and tap count to as many different apps as you want. For example, assign **Ctrl x 3** to both your browser and PDF viewer: one sequence acts on both apps. Each app follows its own **Restore on repeat** setting. An identical app/shortcut assignment cannot be added twice. Different tap counts on the same key are recognized independently: with Ctrl x 2 and Ctrl x 3 assigned, the second tap triggers the first assignment and the third tap triggers the other.
 
 Closing the window keeps the utility in the system tray. Double-click its tray icon to reopen it, or right-click and choose **Quit** to stop it. Only one instance can run at a time. It does not start automatically with Windows.
 
@@ -43,6 +51,6 @@ The build uses the .NET Framework compiler included with Windows and writes `Tap
 powershell -ExecutionPolicy Bypass -File .\test.ps1
 ```
 
-Tests cover key normalization, timing, chords, held keys, interruption, reset, exact process-path matching, and minimization of multiple real windows including a background window. Run in an interactive Windows desktop; window tests briefly open two windows. The global keyboard hook and tray behavior should also be checked manually with physical key presses.
+Tests cover key normalization, timing, chords, held keys, interruption, reset, old/new settings, shared shortcut dispatch, exact process-path matching, and minimizing/restoring real windows in two separate app processes. Run in an interactive Windows desktop; window tests briefly open test windows. The global keyboard hook and tray behavior should also be checked manually with physical key presses.
 
 GitHub Actions builds and uploads a Windows executable artifact for each push.
